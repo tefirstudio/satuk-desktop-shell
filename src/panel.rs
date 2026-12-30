@@ -7,8 +7,9 @@ use iced::futures::channel::mpsc;
 use iced::keyboard::{Key, key};
 use iced::window::{self, Mode, Position};
 use iced::{Point, Subscription, Task, Theme, daemon};
+use satuk::protocol::WindowOp;
 
-use crate::dock::{self, DockReport, LAUNCHER_TITLE, PANEL_TITLE, QUICK_TITLE};
+use crate::dock::{self, DockReport, LAUNCHER_TITLE, OVERVIEW_TITLE, PANEL_TITLE, QUICK_TITLE};
 use crate::entries as entry_tools;
 use crate::launcher::valid_launch_id;
 use crate::link::{self, LinkCommand, LinkEvent};
@@ -23,6 +24,8 @@ pub const LAUNCHER_WIDTH: u32 = 440;
 pub const LAUNCHER_HEIGHT: u32 = 560;
 pub const QUICK_WIDTH: u32 = 320;
 pub const QUICK_HEIGHT: u32 = 300;
+pub const OVERVIEW_WIDTH: u32 = 544;
+pub const OVERVIEW_HEIGHT: u32 = 460;
 
 #[derive(Clone, Debug)]
 pub struct Shell {
@@ -31,6 +34,7 @@ pub struct Shell {
     pub panel_window: Option<window::Id>,
     pub launcher_window: Option<window::Id>,
     pub quick_window: Option<window::Id>,
+    pub overview_window: Option<window::Id>,
     pub dock_report: Option<DockReport>,
     pub dock_error: Option<String>,
 }
@@ -39,6 +43,7 @@ pub struct Shell {
 pub struct BootContext {
     pub screen: (u32, u32),
     pub open_launcher: bool,
+    pub open_overview: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -46,11 +51,18 @@ pub enum Message {
     PanelOpened(window::Id),
     LauncherOpened(window::Id),
     QuickOpened(window::Id),
+    OverviewOpened(window::Id),
     DockConfigured(Result<DockReport, String>),
     ClockTicked(i64),
     LauncherPressed,
     QuickPressed,
+    OverviewPressed,
     WorkspaceSelected(u32),
+    TaskClick(usize),
+    TaskEnter,
+    OverviewTileSelected(usize),
+    OverviewSubmit,
+    OverviewEscape,
     LauncherQuery(String),
     LauncherResultSelected(usize),
     LauncherSubmit,
@@ -94,6 +106,7 @@ pub fn build_shell(context: BootContext) -> Shell {
         panel_window: None,
         launcher_window: None,
         quick_window: None,
+        overview_window: None,
         dock_report: None,
         dock_error: None,
     }
@@ -115,6 +128,9 @@ pub fn boot(context: BootContext) -> (Shell, Task<Message>) {
     let mut tasks = vec![open_task.map(move |_| Message::PanelOpened(id))];
     if context.open_launcher {
         tasks.push(open_launcher(&mut shell));
+    }
+    if context.open_overview {
+        tasks.push(open_overview(&mut shell));
     }
     (shell, Task::batch(tasks))
 }
@@ -183,6 +199,49 @@ fn close_quick(shell: &mut Shell) -> Task<Message> {
     }
 }
 
+fn open_overview(shell: &mut Shell) -> Task<Message> {
+    if shell.overview_window.is_some() {
+        return Task::none();
+    }
+    modules::overview_open(&mut shell.state);
+    let x = shell.screen.0.saturating_sub(OVERVIEW_WIDTH) as f32 / 2.0;
+    let y = shell.screen.1.saturating_sub(OVERVIEW_HEIGHT) as f32 / 2.0;
+    let (id, open_task) = window::open(window::Settings {
+        size: iced::Size::new(OVERVIEW_WIDTH as f32, OVERVIEW_HEIGHT as f32),
+        position: Position::Specific(Point::new(x, y)),
+        resizable: false,
+        decorations: false,
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    });
+    shell.overview_window = Some(id);
+    open_task.map(move |_| Message::OverviewOpened(id))
+}
+
+fn close_overview(shell: &mut Shell) -> Task<Message> {
+    modules::overview_close(&mut shell.state);
+    match shell.overview_window.take() {
+        Some(id) => window::close::<Message>(id).discard(),
+        None => Task::none(),
+    }
+}
+
+fn switch_workspace(shell: &mut Shell, number: u32) -> Task<Message> {
+    modules::select_workspace_from_click(&mut shell.state, number);
+    link::dispatch(LinkCommand::Execute(modules::workspace_action(number)));
+    Task::none()
+}
+
+fn focus_task(target: Option<u64>) -> Task<Message> {
+    if let Some(id) = target {
+        link::dispatch(LinkCommand::Window {
+            id,
+            op: WindowOp::Focus,
+        });
+    }
+    Task::none()
+}
+
 pub fn update(shell: &mut Shell, message: Message) -> Task<Message> {
     match message {
         Message::PanelOpened(id) => {
@@ -215,6 +274,7 @@ pub fn update(shell: &mut Shell, message: Message) -> Task<Message> {
         }
         Message::LauncherOpened(_id) => Task::none(),
         Message::QuickOpened(_id) => Task::none(),
+        Message::OverviewOpened(_id) => Task::none(),
         Message::ClockTicked(epoch) => {
             modules::update_clock(&mut shell.state, epoch);
             Task::none()
@@ -233,11 +293,27 @@ pub fn update(shell: &mut Shell, message: Message) -> Task<Message> {
                 open_quick(shell)
             }
         }
-        Message::WorkspaceSelected(number) => {
-            modules::select_workspace_from_click(&mut shell.state, number);
-            link::dispatch(LinkCommand::Execute(modules::workspace_action(number)));
-            Task::none()
+        Message::OverviewPressed => {
+            if shell.overview_window.is_some() {
+                close_overview(shell)
+            } else {
+                open_overview(shell)
+            }
         }
+        Message::WorkspaceSelected(number) => switch_workspace(shell, number),
+        Message::TaskClick(index) => focus_task(modules::taskbar_target(&shell.state, index)),
+        Message::TaskEnter => focus_task(modules::taskbar_selected_target(&shell.state)),
+        Message::OverviewTileSelected(index) => {
+            match modules::overview_select(&mut shell.state, index) {
+                Some(number) => switch_workspace(shell, number),
+                None => Task::none(),
+            }
+        }
+        Message::OverviewSubmit => match modules::overview_submit(&shell.state) {
+            Some(number) => switch_workspace(shell, number),
+            None => Task::none(),
+        },
+        Message::OverviewEscape => close_overview(shell),
         Message::LauncherQuery(query) => {
             let language = shell.state.language;
             let entries = shell.state.entries.clone();
@@ -374,6 +450,52 @@ fn handle_key(shell: &mut Shell, key: Key, source: window::Id, captured: bool) -
     {
         return close_quick(shell);
     }
+    if shell.overview_window == Some(source)
+        && let Key::Named(named) = &key
+    {
+        return match named {
+            key::Named::ArrowLeft if !captured => {
+                modules::overview_move_left(&mut shell.state);
+                Task::none()
+            }
+            key::Named::ArrowRight if !captured => {
+                modules::overview_move_right(&mut shell.state);
+                Task::none()
+            }
+            key::Named::ArrowUp if !captured => {
+                modules::overview_move_up(&mut shell.state);
+                Task::none()
+            }
+            key::Named::ArrowDown if !captured => {
+                modules::overview_move_down(&mut shell.state);
+                Task::none()
+            }
+            key::Named::Enter if !captured => update(shell, Message::OverviewSubmit),
+            key::Named::Escape => close_overview(shell),
+            _ => Task::none(),
+        };
+    }
+    if shell.panel_window == Some(source)
+        && modules::has_taskbar(&shell.state)
+        && let Key::Named(named) = &key
+    {
+        return match named {
+            key::Named::ArrowLeft if !captured => {
+                modules::taskbar_move_left(&mut shell.state);
+                Task::none()
+            }
+            key::Named::ArrowRight if !captured => {
+                modules::taskbar_move_right(&mut shell.state);
+                Task::none()
+            }
+            key::Named::Enter if !captured => update(shell, Message::TaskEnter),
+            key::Named::Escape => {
+                modules::taskbar_clear(&mut shell.state);
+                Task::none()
+            }
+            _ => Task::none(),
+        };
+    }
     Task::none()
 }
 
@@ -399,6 +521,8 @@ pub fn view(shell: &Shell, id: window::Id) -> View<'_> {
         view::launcher_view(&shell.state)
     } else if shell.quick_window == Some(id) {
         view::quick_view(&shell.state)
+    } else if shell.overview_window == Some(id) {
+        view::overview_view(&shell.state)
     } else {
         view::empty_view()
     }
@@ -411,6 +535,8 @@ pub fn title(shell: &Shell, id: window::Id) -> String {
         LAUNCHER_TITLE.to_string()
     } else if shell.quick_window == Some(id) {
         QUICK_TITLE.to_string()
+    } else if shell.overview_window == Some(id) {
+        OVERVIEW_TITLE.to_string()
     } else {
         PANEL_TITLE.to_string()
     }
@@ -479,7 +605,7 @@ fn sleep_until_epoch(target: i64) -> i64 {
     }
 }
 
-pub fn run(open_launcher: bool, socket: Option<&str>) -> i32 {
+pub fn run(open_launcher: bool, open_overview: bool, socket: Option<&str>) -> i32 {
     let screen = match dock::screen_geometry() {
         Ok(screen) => screen,
         Err(error) => {
@@ -491,6 +617,7 @@ pub fn run(open_launcher: bool, socket: Option<&str>) -> i32 {
     let context = BootContext {
         screen,
         open_launcher,
+        open_overview,
     };
     let result = daemon(move || boot(context), update, view)
         .title(title)

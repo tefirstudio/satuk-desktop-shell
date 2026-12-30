@@ -9,6 +9,7 @@ use x11rb::wrapper::ConnectionExt as _;
 pub const PANEL_TITLE: &str = "satuk-shell-panel";
 pub const LAUNCHER_TITLE: &str = "satuk-shell-launcher";
 pub const QUICK_TITLE: &str = "satuk-shell-quick";
+pub const OVERVIEW_TITLE: &str = "satuk-shell-overview";
 pub const WM_CLASS: &[u8] = b"satuk-shell\0satuk-shell\0";
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -9,7 +9,8 @@ use std::time::Duration;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use satuk::bindings::Action;
 use satuk::ipc::{Client, socket_path};
-use satuk::protocol::{Body, Command, Notice, Reply, WindowInfo, WorkspaceInfo};
+use satuk::protocol::{Body, Command, Notice, Reply, WindowInfo, WindowOp, WorkspaceInfo};
+use satuk::window::WindowId;
 
 pub const RETRY_WAIT: Duration = Duration::from_secs(2);
 pub const MAX_TRIES: u32 = 6;
@@ -19,6 +20,7 @@ static SOCKET: OnceLock<PathBuf> = OnceLock::new();
 
 pub enum LinkCommand {
     Execute(Action),
+    Window { id: u64, op: WindowOp },
     Resync,
     Retry,
     Shutdown,
@@ -194,6 +196,19 @@ fn serve_queries(
                 LinkCommand::Execute(action) => {
                     pending = true;
                     if client.request(Command::Execute { action }).is_err() {
+                        let _ = signals.send(Signal::Failed);
+                        return;
+                    }
+                }
+                LinkCommand::Window { id, op } => {
+                    pending = true;
+                    if client
+                        .request(Command::Window {
+                            window: WindowId(id),
+                            op,
+                        })
+                        .is_err()
+                    {
                         let _ = signals.send(Signal::Failed);
                         return;
                     }

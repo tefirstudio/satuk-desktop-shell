@@ -31,8 +31,8 @@ pub enum Group {
 pub fn module_status(module: Module, online: bool) -> ModuleStatus {
     match module {
         Module::Network | Module::Volume | Module::Battery => ModuleStatus::Unavailable,
-        Module::WindowTitle if online => ModuleStatus::Ready,
-        Module::WindowTitle => ModuleStatus::Unavailable,
+        Module::WindowTitle | Module::Taskbar if online => ModuleStatus::Ready,
+        Module::WindowTitle | Module::Taskbar => ModuleStatus::Unavailable,
         _ => ModuleStatus::Ready,
     }
 }
@@ -107,7 +107,8 @@ pub fn apply_windows(state: &mut ShellState, list: &[WindowInfo]) -> bool {
         .map(|found| found.title.clone());
     let changed = state.window_title != focused;
     update_window_title(state, focused);
-    changed
+    let tasks_changed = state.taskbar.apply(list);
+    changed || tasks_changed
 }
 
 pub fn launcher_open(state: &mut ShellState) {
@@ -122,6 +123,95 @@ pub fn launcher_close(state: &mut ShellState) {
 
 pub fn quick_settings_toggle(state: &mut ShellState, id: &str) -> bool {
     state.quick.toggle(id)
+}
+
+pub fn has_taskbar(state: &ShellState) -> bool {
+    state.panels.iter().any(|panel| {
+        panel.left.contains(&Module::Taskbar)
+            || panel.center.contains(&Module::Taskbar)
+            || panel.right.contains(&Module::Taskbar)
+    })
+}
+
+pub fn taskbar_groups(state: &ShellState) -> Vec<crate::taskbar::Group> {
+    state.taskbar.groups()
+}
+
+pub fn taskbar_move_left(state: &mut ShellState) {
+    state.taskbar.move_left();
+}
+
+pub fn taskbar_move_right(state: &mut ShellState) {
+    state.taskbar.move_right();
+}
+
+pub fn taskbar_clear(state: &mut ShellState) {
+    state.taskbar.clear();
+}
+
+pub fn taskbar_target(state: &ShellState, index: usize) -> Option<u64> {
+    if !state.link_online {
+        return None;
+    }
+    taskbar_groups(state)
+        .get(index)
+        .and_then(|group| group.target(state.active_workspace))
+}
+
+pub fn taskbar_selected_target(state: &ShellState) -> Option<u64> {
+    if !state.link_online {
+        return None;
+    }
+    state.taskbar.activate(state.active_workspace)
+}
+
+pub fn overview_tiles(state: &ShellState) -> Vec<crate::overview::Tile> {
+    crate::overview::tiles(state.workspace_count, &state.taskbar.tasks)
+}
+
+pub fn overview_open(state: &mut ShellState) {
+    let count = overview_tiles(state).len();
+    let active = state.active_workspace;
+    state.overview.open(count, active);
+}
+
+pub fn overview_close(state: &mut ShellState) {
+    state.overview.close();
+}
+
+pub fn overview_move_left(state: &mut ShellState) {
+    state.overview.move_left();
+}
+
+pub fn overview_move_right(state: &mut ShellState) {
+    let count = overview_tiles(state).len();
+    state.overview.move_right(count);
+}
+
+pub fn overview_move_up(state: &mut ShellState) {
+    state.overview.move_up();
+}
+
+pub fn overview_move_down(state: &mut ShellState) {
+    let count = overview_tiles(state).len();
+    state.overview.move_down(count);
+}
+
+pub fn overview_submit(state: &ShellState) -> Option<u32> {
+    let tiles = overview_tiles(state);
+    state
+        .overview
+        .submit(tiles.len())
+        .and_then(|index| tiles.get(index))
+        .map(|tile| tile.number)
+}
+
+pub fn overview_select(state: &mut ShellState, index: usize) -> Option<u32> {
+    let number = overview_tiles(state).get(index).map(|tile| tile.number);
+    if number.is_some() {
+        state.overview.selected = Some(index);
+    }
+    number
 }
 
 #[cfg(test)]
@@ -184,6 +274,92 @@ mod tests {
             module_status(Module::WindowTitle, true),
             ModuleStatus::Ready
         );
+        assert_eq!(
+            module_status(Module::Taskbar, false),
+            ModuleStatus::Unavailable
+        );
+        assert_eq!(module_status(Module::Taskbar, true), ModuleStatus::Ready);
+    }
+
+    #[test]
+    fn the_taskbar_module_is_off_by_default() {
+        let mut state = shell();
+        assert!(!has_taskbar(&state));
+        assert!(taskbar_groups(&state).is_empty());
+        assert_eq!(taskbar_target(&state, 0), None);
+        assert_eq!(taskbar_selected_target(&state), None);
+        let panel = satuk::config::Panel {
+            left: vec![Module::Taskbar],
+            ..satuk::config::Panel::default()
+        };
+        state.panels = vec![crate::state::PanelState::from(&panel)];
+        assert!(has_taskbar(&state));
+        assert_eq!(
+            panel_modules_for(&state.panels[0], Group::Left),
+            vec![Module::Taskbar]
+        );
+    }
+
+    #[test]
+    fn taskbar_commands_need_an_online_link() {
+        let mut state = shell();
+        state.taskbar.tasks = vec![crate::taskbar::Task {
+            id: 7,
+            app: "editor".to_string(),
+            title: "Editor".to_string(),
+            workspace: 1,
+            focused: false,
+            minimized: false,
+        }];
+        assert_eq!(taskbar_target(&state, 0), None);
+        state.taskbar.move_right();
+        assert_eq!(taskbar_selected_target(&state), None);
+        assert!(link_online(&mut state, true));
+        assert_eq!(taskbar_target(&state, 0), Some(7));
+        assert_eq!(taskbar_selected_target(&state), Some(7));
+        assert_eq!(taskbar_target(&state, 3), None);
+    }
+
+    #[test]
+    fn the_window_list_reaches_the_taskbar() {
+        let mut state = shell();
+        let windows = vec![window(7, "Editor", false), window(9, "Terminal", true)];
+        assert!(apply_windows(&mut state, &windows));
+        assert_eq!(state.taskbar.tasks.len(), 2);
+        assert_eq!(taskbar_groups(&state)[0].tasks.len(), 2);
+        assert_eq!(taskbar_groups(&state)[0].title(), "Terminal");
+        let unchanged = vec![window(7, "Editor", false), window(9, "Terminal", true)];
+        assert!(!apply_windows(&mut state, &unchanged));
+        let shrunk = vec![window(7, "Editor", false)];
+        assert!(apply_windows(&mut state, &shrunk));
+        assert_eq!(state.taskbar.tasks.len(), 1);
+        assert_eq!(overview_tiles(&state).len(), 4);
+        assert_eq!(overview_tiles(&state)[0].titles, vec!["Editor".to_string()]);
+        assert!(overview_tiles(&state)[1].titles.is_empty());
+    }
+
+    #[test]
+    fn the_overview_selects_and_submits_tiles() {
+        let mut state = shell();
+        assert_eq!(overview_submit(&state), None);
+        overview_open(&mut state);
+        assert!(state.overview.open);
+        assert_eq!(state.overview.selected, Some(0));
+        assert_eq!(overview_submit(&state), Some(1));
+        overview_move_right(&mut state);
+        assert_eq!(state.overview.selected, Some(1));
+        assert_eq!(overview_submit(&state), Some(2));
+        overview_move_down(&mut state);
+        overview_move_up(&mut state);
+        overview_move_left(&mut state);
+        assert_eq!(state.overview.selected, Some(0));
+        assert_eq!(overview_select(&mut state, 3), Some(4));
+        assert_eq!(state.overview.selected, Some(3));
+        assert_eq!(overview_select(&mut state, 9), None);
+        assert_eq!(state.overview.selected, Some(3));
+        overview_close(&mut state);
+        assert!(!state.overview.open);
+        assert_eq!(overview_submit(&state), None);
     }
 
     #[test]
