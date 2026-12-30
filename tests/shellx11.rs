@@ -1,11 +1,23 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::{JoinHandle, spawn as spawn_thread};
 use std::time::{Duration, Instant};
 
+use satuk::bindings::Action;
+use satuk::config::Config;
+use satuk::desktop::Desktop;
+use satuk::event::Event;
+use satuk::geometry::{Rect, Scale, Size};
+use satuk::ipc::{Client, Server, socket_path};
+use satuk::output::{Output, OutputId};
+use satuk::protocol::{Body, Reply};
+use satuk::window::{Kind, WindowId, WindowSpec};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt, GetPropertyReply};
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -17,6 +29,11 @@ const WAIT: Duration = Duration::from_secs(15);
 const PANEL_TITLE: &str = "satuk-shell-panel";
 const LAUNCHER_TITLE: &str = "satuk-shell-launcher";
 const QUICK_TITLE: &str = "satuk-shell-quick";
+const WIDTH: usize = 1024;
+const HEIGHT: usize = 32;
+const PRIMARY: [u8; 3] = [0x58, 0x65, 0xf2];
+const TEXT: [u8; 3] = [229, 229, 229];
+const TITLE_LEFT: i32 = 170;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -36,6 +53,139 @@ impl Drop for Harness {
     }
 }
 
+struct Stage {
+    xvfb: Child,
+    conn: RustConnection,
+    display: String,
+    lib_dir: PathBuf,
+}
+
+enum Feed {
+    Open { id: u64, title: String },
+    Workspace(u32),
+    Stop,
+}
+
+struct Room {
+    socket: PathBuf,
+    root: Option<PathBuf>,
+    feed: Sender<Feed>,
+    subscribers: Arc<AtomicU32>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(root) = self.root.take() {
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+}
+
+impl Room {
+    fn start() -> Room {
+        let dir = env::temp_dir().join(format!(
+            "satuk-shell-room-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("room directory");
+        let mut room = Room::start_at(dir.join("session").join("satuk.sock"));
+        room.root = Some(dir);
+        room
+    }
+
+    fn start_at(socket: PathBuf) -> Room {
+        let (feed, orders) = channel::<Feed>();
+        let subscribers = Arc::new(AtomicU32::new(0));
+        let seen = subscribers.clone();
+        let path = socket.clone();
+        let worker = spawn_thread(move || serve(path, orders, seen));
+        Room {
+            socket,
+            root: None,
+            feed,
+            subscribers,
+            worker: Some(worker),
+        }
+    }
+
+    fn open(&self, id: u64, title: &str) {
+        self.feed
+            .send(Feed::Open {
+                id,
+                title: title.to_string(),
+            })
+            .expect("room feed");
+    }
+
+    fn workspace(&self, number: u32) {
+        self.feed.send(Feed::Workspace(number)).expect("room feed");
+    }
+
+    fn stop(&mut self) {
+        let _ = self.feed.send(Feed::Stop);
+        if let Some(worker) = self.worker.take() {
+            worker.join().expect("room worker must finish");
+        }
+    }
+}
+
+fn serve(path: PathBuf, orders: Receiver<Feed>, seen: Arc<AtomicU32>) {
+    let screen = Output::new(
+        OutputId(0),
+        "DP-1",
+        Rect::new(0, 0, 1024, 768),
+        Scale::new(1.0),
+    );
+    let mut desktop = Desktop::new(Config::default(), vec![screen]).0;
+    let Ok(mut server) = Server::bind_with(&path, |_name: &str| None) else {
+        return;
+    };
+    let mut effects = Vec::new();
+    let mut pending = Vec::new();
+    let mut events = Vec::new();
+    loop {
+        let mut stop = false;
+        while let Ok(order) = orders.try_recv() {
+            match order {
+                Feed::Open { id, title } => pending.push(Event::WindowAdded(WindowSpec {
+                    id: WindowId(id),
+                    app: "satuk".to_string(),
+                    instance: "satuk".to_string(),
+                    title,
+                    kind: Kind::Normal,
+                    transient: None,
+                    min: Size::default(),
+                    floating: None,
+                    tiled: None,
+                    flags: Default::default(),
+                })),
+                Feed::Workspace(number) => {
+                    pending.push(Event::Action(Action::WorkspaceSelect(number)))
+                }
+                Feed::Stop => stop = true,
+            }
+        }
+        for event in pending.drain(..) {
+            effects.extend(desktop.apply(event));
+        }
+        events.clear();
+        effects.extend(server.poll(&mut desktop, &mut events));
+        if !effects.is_empty() {
+            server.broadcast(&effects);
+            effects.clear();
+        }
+        seen.store(server.subscriber_count() as u32, Ordering::SeqCst);
+        if stop {
+            seen.store(0, Ordering::SeqCst);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn lib_candidates() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(override_dir) = env::var("SATUK_SHELL_X11_LIB_DIR") {
@@ -51,7 +201,7 @@ fn lib_candidates() -> Option<PathBuf> {
         .find(|dir| dir.join("libxkbcommon-x11.so.0").exists())
 }
 
-fn start_harness(open_launcher: bool, language: &str) -> (Harness, RustConnection) {
+fn stage() -> Stage {
     let Some(lib_dir) = lib_candidates() else {
         panic!("libxkbcommon-x11.so.0 is required; set SATUK_SHELL_X11_LIB_DIR");
     };
@@ -81,25 +231,73 @@ fn start_harness(open_launcher: bool, language: &str) -> (Harness, RustConnectio
             let _ = xvfb.wait();
             continue;
         };
-        let mut command = Command::new(BINARY);
-        if open_launcher {
-            command.arg("--launcher");
-        }
-        command
-            .env("DISPLAY", &display)
-            .env("LC_ALL", language)
-            .env("LANG", language)
-            .env("LD_LIBRARY_PATH", &lib_dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        let shell = command.spawn().expect("satuk-shell binary must run");
-        let harness = Harness {
+        return Stage {
             xvfb,
-            shell: Some(shell),
+            conn,
+            display,
+            lib_dir,
         };
-        return (harness, conn);
     }
     panic!("no free display number for Xvfb");
+}
+
+fn launch(stage: &Stage, args: &[&str], language: &str, envs: &[(&str, &str)]) -> Child {
+    let mut command = Command::new(BINARY);
+    for arg in args {
+        command.arg(arg);
+    }
+    command
+        .env("DISPLAY", &stage.display)
+        .env("LC_ALL", language)
+        .env("LANG", language)
+        .env("LD_LIBRARY_PATH", &stage.lib_dir);
+    for name in [
+        "XDG_RUNTIME_DIR",
+        "SATUK_SOCKET",
+        "SATUK_NAMESPACE",
+        "WAYLAND_DISPLAY",
+    ] {
+        command.env_remove(name);
+    }
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("satuk-shell binary must run")
+}
+
+fn start_harness(open_launcher: bool, language: &str) -> (Harness, RustConnection) {
+    let stage = stage();
+    let mut args: Vec<&str> = Vec::new();
+    if open_launcher {
+        args.push("--launcher");
+    }
+    let shell = launch(&stage, &args, language, &[]);
+    let conn = stage.conn;
+    (
+        Harness {
+            xvfb: stage.xvfb,
+            shell: Some(shell),
+        },
+        conn,
+    )
+}
+
+fn start_linked(socket: &Path) -> (Harness, RustConnection) {
+    let stage = stage();
+    let socket_text = socket.display().to_string();
+    let shell = launch(&stage, &["--socket", &socket_text], "C", &[]);
+    let conn = stage.conn;
+    (
+        Harness {
+            xvfb: stage.xvfb,
+            shell: Some(shell),
+        },
+        conn,
+    )
 }
 
 fn root_window(conn: &RustConnection) -> u32 {
@@ -283,11 +481,192 @@ fn shutdown_shell(harness: &mut Harness) {
     }
 }
 
+fn frame(conn: &RustConnection, window: u32) -> Option<Vec<[u8; 3]>> {
+    let image = conn
+        .get_image(
+            xproto::ImageFormat::Z_PIXMAP,
+            window,
+            0,
+            0,
+            WIDTH as u16,
+            HEIGHT as u16,
+            0xffffffff,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let mut pixels = Vec::with_capacity(WIDTH * HEIGHT);
+    for chunk in image.data.as_chunks::<4>().0 {
+        pixels.push([chunk[2], chunk[1], chunk[0]]);
+    }
+    Some(pixels)
+}
+
+fn near(found: [u8; 3], wanted: [u8; 3]) -> bool {
+    found[0].abs_diff(wanted[0]) <= 12
+        && found[1].abs_diff(wanted[1]) <= 12
+        && found[2].abs_diff(wanted[2]) <= 12
+}
+
+fn accent_span(conn: &RustConnection, window: u32) -> Option<(f32, i32)> {
+    let pixels = frame(conn, window)?;
+    let mut per_column = [0usize; WIDTH];
+    for (index, pixel) in pixels.iter().enumerate() {
+        if near(*pixel, PRIMARY) {
+            per_column[index % WIDTH] += 1;
+        }
+    }
+    let mut right: i32 = 0;
+    let mut found = false;
+    for x in (40..300).rev() {
+        if per_column[x] >= 15 {
+            right = x as i32;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut left = right;
+    while left > 40 && per_column[(left - 1) as usize] >= 8 {
+        left -= 1;
+    }
+    let span = right - left + 1;
+    if !(6..=60).contains(&span) {
+        return None;
+    }
+    Some(((left + right) as f32 / 2.0, right))
+}
+
+fn title_marks(conn: &RustConnection, window: u32, from: i32) -> Option<(usize, i32, i32)> {
+    let pixels = frame(conn, window)?;
+    let mut count = 0;
+    let mut left = i32::MAX;
+    let mut right = i32::MIN;
+    for (index, pixel) in pixels.iter().enumerate() {
+        let x = (index % WIDTH) as i32;
+        if x < from || x > 700 {
+            continue;
+        }
+        if near(*pixel, TEXT) {
+            count += 1;
+            left = left.min(x);
+            right = right.max(x);
+        }
+    }
+    if count < 8 {
+        return None;
+    }
+    Some((count, left, right))
+}
+
+fn wait_dock(conn: &RustConnection, window: u32) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        let window_type = atoms_of(conn, window, "_NET_WM_WINDOW_TYPE");
+        let strut = cardinal(conn, window, "_NET_WM_STRUT_PARTIAL");
+        if window_type
+            .iter()
+            .any(|name| name == "_NET_WM_WINDOW_TYPE_DOCK")
+            && strut.len() == 12
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the panel never became a configured dock window");
+}
+
+fn wait_accent(conn: &RustConnection, window: u32, what: &str) -> (f32, i32) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if let Some(found) = accent_span(conn, window) {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("{what} never rendered");
+}
+
+fn wait_accent_away(conn: &RustConnection, window: u32, from: f32, what: &str) -> f32 {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if let Some((found, _)) = accent_span(conn, window)
+            && (found - from).abs() > 6.0
+        {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("{what} never moved the indicator away from {from}");
+}
+
+fn wait_title(conn: &RustConnection, window: u32, from: i32, what: &str) -> (usize, i32, i32) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if let Some(found) = title_marks(conn, window, from) {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("{what} never rendered");
+}
+
+fn wait_title_gone(conn: &RustConnection, window: u32, from: i32, what: &str) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if title_marks(conn, window, from).is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("{what} never fell back to the unavailable state");
+}
+
+fn wait_subscribers(room: &Room, wanted: u32) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if room.subscribers.load(Ordering::SeqCst) == wanted {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the shell never reached {wanted} session subscribers");
+}
+
+fn visible_workspace(socket: &Path) -> u32 {
+    let mut client = Client::connect(socket).expect("the query client connects");
+    match client.request(satuk::protocol::Command::Workspaces) {
+        Ok(Reply::Ok {
+            body: Body::Workspaces(list),
+            ..
+        }) => list
+            .into_iter()
+            .find(|found| found.visible)
+            .map(|found| found.number)
+            .unwrap_or(0),
+        found => panic!("unexpected workspaces reply: {found:?}"),
+    }
+}
+
+fn wait_active(room: &Room, number: u32) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if visible_workspace(&room.socket) == number {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the server never showed workspace {number}");
+}
+
 #[test]
 fn panel_is_a_dock_window_with_struts() {
     let (mut harness, conn) = start_harness(false, "C");
     let panel = wait_for_window(&conn, PANEL_TITLE).expect("panel window must appear");
     assert_eq!(wm_name(&conn, panel).as_deref(), Some(PANEL_TITLE));
+    wait_dock(&conn, panel);
     let window_type = atoms_of(&conn, panel, "_NET_WM_WINDOW_TYPE");
     assert!(
         window_type
@@ -382,24 +761,19 @@ fn super_key_toggles_the_launcher() {
 fn turkish_session_renders_colored_panel() {
     let (mut harness, conn) = start_harness(false, "tr_TR.UTF-8");
     let panel = wait_for_window(&conn, PANEL_TITLE).expect("panel window");
-    let image = conn
-        .get_image(
-            xproto::ImageFormat::Z_PIXMAP,
-            panel,
-            0,
-            0,
-            1024,
-            32,
-            0xffffffff,
-        )
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .expect("panel pixels must be readable");
+    let deadline = Instant::now() + WAIT;
     let mut colors = std::collections::HashSet::new();
-    for chunk in image.data.chunks(4) {
-        if chunk.len() == 4 {
-            colors.insert([chunk[0], chunk[1], chunk[2]]);
+    while Instant::now() < deadline {
+        colors.clear();
+        if let Some(pixels) = frame(&conn, panel) {
+            for pixel in pixels {
+                colors.insert(pixel);
+            }
         }
+        if colors.len() > 4 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     assert!(
         colors.len() > 4,
@@ -407,4 +781,165 @@ fn turkish_session_renders_colored_panel() {
         colors.len()
     );
     shutdown_shell(&mut harness);
+}
+
+#[test]
+fn the_panel_follows_the_session_server() {
+    let room = Room::start();
+    let (mut harness, conn) = start_linked(&room.socket);
+    let panel = wait_for_window(&conn, PANEL_TITLE).expect("panel window must appear");
+    wait_subscribers(&room, 1);
+
+    let (first, _) = wait_accent(&conn, panel, "the workspace indicator");
+    assert!(
+        (60.0..260.0).contains(&first),
+        "the active indicator must sit in the left group: {first}"
+    );
+
+    room.open(7, "Editor");
+    let (_, left, right) = wait_title(&conn, panel, TITLE_LEFT, "the focused title");
+    let short = right - left;
+
+    room.open(9, "Terminal beta gamma delta epsilon");
+    let deadline = Instant::now() + WAIT;
+    let long = loop {
+        if let Some((_, left, right)) = title_marks(&conn, panel, TITLE_LEFT) {
+            let found = right - left;
+            if found > short + 80 {
+                break found;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the title never grew past {short}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        long > short,
+        "the newly focused window must widen the title"
+    );
+
+    room.workspace(3);
+    wait_active(&room, 3);
+    let third = wait_accent_away(&conn, panel, first, "the server switch to workspace 3");
+    assert!(
+        third > first,
+        "the indicator must move right: {first} -> {third}"
+    );
+
+    let pitch = (third - first) / 2.0;
+    let target = first + pitch;
+    click(&conn, target.round() as i16, 16);
+    wait_active(&room, 2);
+    let second = wait_accent_away(&conn, panel, third, "the workspace click");
+    assert!(
+        (second - target).abs() <= 5.0,
+        "the indicator must sit on the clicked workspace: {second} vs {target}"
+    );
+    assert_eq!(visible_workspace(&room.socket), 2);
+    shutdown_shell(&mut harness);
+}
+
+#[test]
+fn the_shell_survives_the_server_going_away() {
+    let mut room = Room::start();
+    let (mut harness, conn) = start_linked(&room.socket);
+    let panel = wait_for_window(&conn, PANEL_TITLE).expect("panel window must appear");
+    wait_subscribers(&room, 1);
+
+    let (first, _) = wait_accent(&conn, panel, "the workspace indicator");
+    room.workspace(2);
+    wait_active(&room, 2);
+    let second = wait_accent_away(&conn, panel, first, "the server switch to workspace 2");
+    let pitch = second - first;
+    room.workspace(1);
+    wait_active(&room, 1);
+    wait_accent_away(&conn, panel, second, "the return to workspace 1");
+
+    room.open(5, "Editor");
+    wait_title(&conn, panel, TITLE_LEFT, "the focused title");
+
+    room.stop();
+    wait_title_gone(&conn, panel, TITLE_LEFT, "the focused title");
+    assert!(
+        window_with_name(&conn, PANEL_TITLE).is_some(),
+        "the panel must stay mapped after the server dies"
+    );
+    assert!(
+        !room.socket.exists(),
+        "the socket must be gone with the server"
+    );
+    assert_eq!(room.subscribers.load(Ordering::SeqCst), 0);
+
+    let target = first + 2.0 * pitch;
+    click(&conn, target.round() as i16, 16);
+    let deadline = Instant::now() + WAIT;
+    let local = loop {
+        if let Some((found, _)) = accent_span(&conn, panel) {
+            assert!(
+                (found - target).abs() <= 5.0,
+                "the offline click must update the local indicator: {found} vs {target}"
+            );
+            break found;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the indicator disappeared while offline"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    std::thread::sleep(Duration::from_millis(11500));
+    assert!(
+        window_with_name(&conn, PANEL_TITLE).is_some(),
+        "the panel must survive the whole retry window"
+    );
+
+    let fresh = Room::start_at(room.socket.clone());
+    focus_window(&conn, panel);
+    wait_subscribers(&fresh, 1);
+
+    fresh.workspace(4);
+    wait_active(&fresh, 4);
+    wait_accent_away(&conn, panel, local, "the recovery switch to workspace 4");
+    shutdown_shell(&mut harness);
+    drop(fresh);
+}
+
+#[test]
+fn the_socket_path_comes_from_the_runtime_directory() {
+    let dir = env::temp_dir().join(format!(
+        "satuk-shell-runtime-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).expect("runtime directory");
+    let stage = stage();
+    let runtime = dir.display().to_string();
+    let display = stage.display.clone();
+    let derived = socket_path(move |name| match name {
+        "XDG_RUNTIME_DIR" => Some(runtime.clone()),
+        "DISPLAY" => Some(display.clone()),
+        _ => None,
+    })
+    .expect("the derived socket path");
+    let room = Room::start_at(derived);
+    let shell = launch(
+        &stage,
+        &[],
+        "C",
+        &[("XDG_RUNTIME_DIR", &dir.display().to_string())],
+    );
+    let mut harness = Harness {
+        xvfb: stage.xvfb,
+        shell: Some(shell),
+    };
+    let panel = wait_for_window(&stage.conn, PANEL_TITLE).expect("panel window must appear");
+    wait_subscribers(&room, 1);
+    let (first, _) = wait_accent(&stage.conn, panel, "the workspace indicator");
+    assert!((60.0..220.0).contains(&first));
+    shutdown_shell(&mut harness);
+    drop(room);
+    std::fs::remove_dir_all(&dir).ok();
 }
