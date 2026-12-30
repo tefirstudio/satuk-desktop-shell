@@ -19,7 +19,7 @@ use satuk::output::{Output, OutputId};
 use satuk::protocol::{Body, Reply};
 use satuk::window::{Kind, WindowId, WindowSpec};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt, GetPropertyReply};
+use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt, GetPropertyReply, MapState};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -373,6 +373,25 @@ fn wait_for_window(conn: &RustConnection, title: &str) -> Option<u32> {
     None
 }
 
+fn wait_mapped(conn: &RustConnection, title: &str) -> u32 {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(window) = window_with_name(conn, title)
+            && conn
+                .get_window_attributes(window)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|found| found.map_state == MapState::VIEWABLE)
+        {
+            return window;
+        }
+        if Instant::now() >= deadline {
+            panic!("{title} never mapped");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn wait_gone(conn: &RustConnection, title: &str) -> bool {
     let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
@@ -664,7 +683,7 @@ fn wait_active(room: &Room, number: u32) {
 #[test]
 fn panel_is_a_dock_window_with_struts() {
     let (mut harness, conn) = start_harness(false, "C");
-    let panel = wait_for_window(&conn, PANEL_TITLE).expect("panel window must appear");
+    let panel = wait_mapped(&conn, PANEL_TITLE);
     assert_eq!(wm_name(&conn, panel).as_deref(), Some(PANEL_TITLE));
     wait_dock(&conn, panel);
     let window_type = atoms_of(&conn, panel, "_NET_WM_WINDOW_TYPE");
@@ -693,7 +712,7 @@ fn panel_is_a_dock_window_with_struts() {
 #[test]
 fn launcher_button_opens_and_escape_closes() {
     let (mut harness, conn) = start_harness(false, "C");
-    wait_for_window(&conn, PANEL_TITLE).expect("panel window");
+    wait_mapped(&conn, PANEL_TITLE);
     click(&conn, 30, 16);
     let launcher = wait_for_window(&conn, LAUNCHER_TITLE)
         .expect("launcher window must open from the panel button");
@@ -713,7 +732,7 @@ fn launcher_button_opens_and_escape_closes() {
 #[test]
 fn quick_settings_button_opens_toggles_window() {
     let (mut harness, conn) = start_harness(false, "C");
-    wait_for_window(&conn, PANEL_TITLE).expect("panel window");
+    wait_mapped(&conn, PANEL_TITLE);
     click(&conn, 995, 16);
     let quick = wait_for_window(&conn, QUICK_TITLE)
         .expect("quick settings window must open from its button");
@@ -742,8 +761,7 @@ fn launcher_flag_opens_the_launcher_at_boot() {
 #[test]
 fn super_key_toggles_the_launcher() {
     let (mut harness, conn) = start_harness(false, "C");
-    wait_for_window(&conn, PANEL_TITLE).expect("panel window");
-    let panel = wait_for_window(&conn, PANEL_TITLE).expect("panel window");
+    let panel = wait_mapped(&conn, PANEL_TITLE);
     click(&conn, 512, 16);
     focus_window(&conn, panel);
     assert!(press_key(&conn, 0xffeb), "Xvfb keymap lacks Super_L");
@@ -760,7 +778,7 @@ fn super_key_toggles_the_launcher() {
 #[test]
 fn turkish_session_renders_colored_panel() {
     let (mut harness, conn) = start_harness(false, "tr_TR.UTF-8");
-    let panel = wait_for_window(&conn, PANEL_TITLE).expect("panel window");
+    let panel = wait_mapped(&conn, PANEL_TITLE);
     let deadline = Instant::now() + WAIT;
     let mut colors = std::collections::HashSet::new();
     while Instant::now() < deadline {
@@ -787,7 +805,7 @@ fn turkish_session_renders_colored_panel() {
 fn the_panel_follows_the_session_server() {
     let room = Room::start();
     let (mut harness, conn) = start_linked(&room.socket);
-    let panel = wait_for_window(&conn, PANEL_TITLE).expect("panel window must appear");
+    let panel = wait_mapped(&conn, PANEL_TITLE);
     wait_subscribers(&room, 1);
 
     let (first, _) = wait_accent(&conn, panel, "the workspace indicator");
@@ -845,7 +863,7 @@ fn the_panel_follows_the_session_server() {
 fn the_shell_survives_the_server_going_away() {
     let mut room = Room::start();
     let (mut harness, conn) = start_linked(&room.socket);
-    let panel = wait_for_window(&conn, PANEL_TITLE).expect("panel window must appear");
+    let panel = wait_mapped(&conn, PANEL_TITLE);
     wait_subscribers(&room, 1);
 
     let (first, _) = wait_accent(&conn, panel, "the workspace indicator");

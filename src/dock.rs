@@ -88,6 +88,23 @@ pub fn window_title(conn: &RustConnection, atoms: &Atoms, window: u32) -> Option
     property_text(conn, window, AtomEnum::WM_NAME, AtomEnum::STRING)
 }
 
+pub fn window_pid(
+    conn: &RustConnection,
+    atoms: &Atoms,
+    window: u32,
+) -> Result<Option<u32>, x11rb::errors::ReplyError> {
+    let reply = conn
+        .get_property(false, window, atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)?
+        .reply()?;
+    let bytes = reply.value;
+    if bytes.len() < 4 {
+        return Ok(None);
+    }
+    Ok(Some(u32::from_ne_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3],
+    ])))
+}
+
 pub fn find_window_by_title(
     conn: &RustConnection,
     atoms: &Atoms,
@@ -210,8 +227,11 @@ pub fn configure_panel_by_title(
         let found =
             find_window_by_title(&conn, &atoms, title).map_err(|error| error.to_string())?;
         if let Some(window) = found {
-            return configure_dock(&conn, window, target_width, height, pid)
-                .map_err(|error| error.to_string());
+            let owner = window_pid(&conn, &atoms, window).map_err(|error| error.to_string())?;
+            if owner.is_none_or(|found| found == pid) {
+                return configure_dock(&conn, window, target_width, height, pid)
+                    .map_err(|error| error.to_string());
+            }
         }
         attempts += 1;
         if attempts >= 25 {

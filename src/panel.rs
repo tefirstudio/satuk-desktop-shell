@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use iced::event::{self, Status};
 use iced::futures::channel::mpsc;
 use iced::keyboard::{Key, key};
-use iced::window::{self, Position};
+use iced::window::{self, Mode, Position};
 use iced::{Point, Subscription, Task, Theme, daemon};
 
 use crate::dock::{self, DockReport, LAUNCHER_TITLE, PANEL_TITLE, QUICK_TITLE};
@@ -107,6 +107,7 @@ pub fn boot(context: BootContext) -> (Shell, Task<Message>) {
         position: Position::Specific(Point::new(0.0, 0.0)),
         resizable: false,
         decorations: false,
+        visible: false,
         exit_on_close_request: false,
         ..window::Settings::default()
     });
@@ -197,17 +198,21 @@ pub fn update(shell: &mut Shell, message: Message) -> Task<Message> {
             );
             Task::perform(async move { job }, Message::DockConfigured)
         }
-        Message::DockConfigured(result) => match result {
-            Ok(report) => {
-                shell.dock_report = Some(report);
-                shell.dock_error = None;
-                Task::none()
+        Message::DockConfigured(result) => {
+            match result {
+                Ok(report) => {
+                    shell.dock_report = Some(report);
+                    shell.dock_error = None;
+                }
+                Err(error) => {
+                    shell.dock_error = Some(error);
+                }
             }
-            Err(error) => {
-                shell.dock_error = Some(error);
-                Task::none()
+            match shell.panel_window {
+                Some(id) => window::set_mode::<Message>(id, Mode::Windowed).discard(),
+                None => Task::none(),
             }
-        },
+        }
         Message::LauncherOpened(_id) => Task::none(),
         Message::QuickOpened(_id) => Task::none(),
         Message::ClockTicked(epoch) => {
