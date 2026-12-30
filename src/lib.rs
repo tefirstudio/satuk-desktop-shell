@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 
+pub mod dock;
 pub mod entries;
 pub mod launcher;
 pub mod locale;
 pub mod modules;
+pub mod panel;
 pub mod quick;
 pub mod state;
 pub mod timefmt;
+pub mod view;
