@@ -87,15 +87,7 @@ fn workspace_row<'a>(state: &'a ShellState) -> View<'a> {
     let mut buttons: Vec<View<'_>> = Vec::new();
     for number in 1..=state.workspace_count {
         let active = number == state.active_workspace;
-        let label = text(format!("{number}"))
-            .size(12)
-            .style(move |theme: &iced::Theme| iced::widget::text::Style {
-                color: if active {
-                    Some(theme.palette().primary)
-                } else {
-                    Some(theme.palette().text)
-                },
-            });
+        let label = text(format!("{number}")).size(12);
         buttons.push(
             button(
                 container(label)
@@ -103,6 +95,12 @@ fn workspace_row<'a>(state: &'a ShellState) -> View<'a> {
                     .align_y(alignment::Vertical::Center),
             )
             .padding(4)
+            .style(
+                move |theme: &iced::Theme, _status| iced::widget::button::Style {
+                    background: active.then(|| iced::Background::Color(theme.palette().primary)),
+                    ..iced::widget::button::Style::default()
+                },
+            )
             .on_press(Message::WorkspaceSelected(number))
             .into(),
         );
