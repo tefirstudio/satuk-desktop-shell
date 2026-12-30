@@ -189,7 +189,7 @@ fn serve_queries(
                     alive = false;
                     break;
                 }
-                LinkCommand::Retry => {}
+                LinkCommand::Retry => pending = true,
                 LinkCommand::Resync => pending = true,
                 LinkCommand::Execute(action) => {
                     pending = true;
