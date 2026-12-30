@@ -18,6 +18,7 @@ use satuk::ipc::{Client, Server, socket_path};
 use satuk::output::{Output, OutputId};
 use satuk::protocol::{Body, Reply};
 use satuk::window::{Kind, WindowId, WindowSpec};
+use satukshell::overview::{TILE_HEIGHT, TILE_WIDTH};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt, GetPropertyReply, MapState};
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -29,6 +30,10 @@ const WAIT: Duration = Duration::from_secs(15);
 const PANEL_TITLE: &str = "satuk-shell-panel";
 const LAUNCHER_TITLE: &str = "satuk-shell-launcher";
 const QUICK_TITLE: &str = "satuk-shell-quick";
+const OVERVIEW_TITLE: &str = "satuk-shell-overview";
+const TASKBAR_CONFIG: &str = "version = 1\n\n[[panels]]\nleft = [\"taskbar\"]\nright = []\n";
+const OVERVIEW_WIDTH: u32 = 544;
+const OVERVIEW_HEIGHT: u32 = 460;
 const WIDTH: usize = 1024;
 const HEIGHT: usize = 32;
 const PRIMARY: [u8; 3] = [0x58, 0x65, 0xf2];
@@ -61,7 +66,8 @@ struct Stage {
 }
 
 enum Feed {
-    Open { id: u64, title: String },
+    Open { id: u64, app: String, title: String },
+    Close(u64),
     Workspace(u32),
     Stop,
 }
@@ -112,12 +118,21 @@ impl Room {
     }
 
     fn open(&self, id: u64, title: &str) {
+        self.open_app(id, "satuk", title);
+    }
+
+    fn open_app(&self, id: u64, app: &str, title: &str) {
         self.feed
             .send(Feed::Open {
                 id,
+                app: app.to_string(),
                 title: title.to_string(),
             })
             .expect("room feed");
+    }
+
+    fn close(&self, id: u64) {
+        self.feed.send(Feed::Close(id)).expect("room feed");
     }
 
     fn workspace(&self, number: u32) {
@@ -150,18 +165,21 @@ fn serve(path: PathBuf, orders: Receiver<Feed>, seen: Arc<AtomicU32>) {
         let mut stop = false;
         while let Ok(order) = orders.try_recv() {
             match order {
-                Feed::Open { id, title } => pending.push(Event::WindowAdded(WindowSpec {
-                    id: WindowId(id),
-                    app: "satuk".to_string(),
-                    instance: "satuk".to_string(),
-                    title,
-                    kind: Kind::Normal,
-                    transient: None,
-                    min: Size::default(),
-                    floating: None,
-                    tiled: None,
-                    flags: Default::default(),
-                })),
+                Feed::Open { id, app, title } => {
+                    pending.push(Event::WindowAdded(WindowSpec {
+                        id: WindowId(id),
+                        app: app.clone(),
+                        instance: app.clone(),
+                        title,
+                        kind: Kind::Normal,
+                        transient: None,
+                        min: Size::default(),
+                        floating: None,
+                        tiled: None,
+                        flags: Default::default(),
+                    }));
+                }
+                Feed::Close(id) => pending.push(Event::WindowRemoved(WindowId(id))),
                 Feed::Workspace(number) => {
                     pending.push(Event::Action(Action::WorkspaceSelect(number)))
                 }
@@ -270,12 +288,16 @@ fn launch(stage: &Stage, args: &[&str], language: &str, envs: &[(&str, &str)]) -
 }
 
 fn start_harness(open_launcher: bool, language: &str) -> (Harness, RustConnection) {
-    let stage = stage();
     let mut args: Vec<&str> = Vec::new();
     if open_launcher {
         args.push("--launcher");
     }
-    let shell = launch(&stage, &args, language, &[]);
+    start_args(&args, language)
+}
+
+fn start_args(args: &[&str], language: &str) -> (Harness, RustConnection) {
+    let stage = stage();
+    let shell = launch(&stage, args, language, &[]);
     let conn = stage.conn;
     (
         Harness {
@@ -287,9 +309,43 @@ fn start_harness(open_launcher: bool, language: &str) -> (Harness, RustConnectio
 }
 
 fn start_linked(socket: &Path) -> (Harness, RustConnection) {
+    start_configured(socket, &write_config(""), &[])
+}
+
+struct ConfigDir {
+    root: PathBuf,
+}
+
+impl Drop for ConfigDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.root).ok();
+    }
+}
+
+fn write_config(text: &str) -> ConfigDir {
+    let root = env::temp_dir().join(format!(
+        "satuk-shell-config-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(root.join("satuk")).expect("config directory");
+    std::fs::write(root.join("satuk").join("shell.toml"), text).expect("config file");
+    ConfigDir { root }
+}
+
+fn start_configured(socket: &Path, config: &ConfigDir, args: &[&str]) -> (Harness, RustConnection) {
     let stage = stage();
     let socket_text = socket.display().to_string();
-    let shell = launch(&stage, &["--socket", &socket_text], "C", &[]);
+    let config_text = config.root.display().to_string();
+    let shell = launch(
+        &stage,
+        args,
+        "C",
+        &[
+            ("SATUK_SOCKET", &socket_text),
+            ("XDG_CONFIG_HOME", &config_text),
+        ],
+    );
     let conn = stage.conn;
     (
         Harness {
@@ -680,6 +736,181 @@ fn wait_active(room: &Room, number: u32) {
     panic!("the server never showed workspace {number}");
 }
 
+fn windows_with_focus(socket: &Path) -> Vec<(u64, bool)> {
+    let mut client = Client::connect(socket).expect("the query client connects");
+    match client.request(satuk::protocol::Command::Windows) {
+        Ok(Reply::Ok {
+            body: Body::Windows(list),
+            ..
+        }) => list
+            .into_iter()
+            .map(|found| (found.id, found.focused))
+            .collect(),
+        found => panic!("unexpected windows reply: {found:?}"),
+    }
+}
+
+fn wait_windows_with_focus(socket: &Path, wanted: &[(u64, bool)]) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if windows_with_focus(socket).as_slice() == wanted {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the server never reached the window list {wanted:?}");
+}
+
+fn focused_window(socket: &Path) -> Option<u64> {
+    let mut client = Client::connect(socket).expect("the query client connects");
+    match client.request(satuk::protocol::Command::Focus) {
+        Ok(Reply::Ok {
+            body: Body::Focus(focus),
+            ..
+        }) => focus,
+        found => panic!("unexpected focus reply: {found:?}"),
+    }
+}
+
+fn wait_focused(socket: &Path, wanted: Option<u64>) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if focused_window(socket) == wanted {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the server never focused window {wanted:?}");
+}
+
+fn wait_window_ids(socket: &Path, wanted: &[u64]) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        let ids: Vec<u64> = windows_with_focus(socket)
+            .into_iter()
+            .map(|found| found.0)
+            .collect();
+        if ids.as_slice() == wanted {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the server never reached the window ids {wanted:?}");
+}
+
+fn primary_spans(conn: &RustConnection, window: u32, limit: usize) -> Vec<(i32, i32)> {
+    let Some(pixels) = frame(conn, window) else {
+        return Vec::new();
+    };
+    let mut per_column = [0usize; WIDTH];
+    for (index, pixel) in pixels.iter().enumerate() {
+        if near(*pixel, PRIMARY) {
+            per_column[index % WIDTH] += 1;
+        }
+    }
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (x, count) in per_column.iter().enumerate().take(limit) {
+        let hit = *count >= 15;
+        match (start, hit) {
+            (None, true) => start = Some(x),
+            (Some(found), false) => {
+                spans.push((found as i32, x as i32 - 1));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(found) = start {
+        spans.push((found as i32, limit as i32 - 1));
+    }
+    spans
+}
+
+fn wait_task_accent(conn: &RustConnection, window: u32, span: (i32, i32), what: &str) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if primary_spans(conn, window, 460)
+            .iter()
+            .any(|found| found.0 >= span.0 && found.1 <= span.1)
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("{what} never rendered");
+}
+
+fn accent_in_region(
+    conn: &RustConnection,
+    window: u32,
+    width: u32,
+    height: u32,
+    index: usize,
+) -> bool {
+    let Some(image) = conn
+        .get_image(
+            xproto::ImageFormat::Z_PIXMAP,
+            window,
+            0,
+            0,
+            width as u16,
+            height as u16,
+            0xffffffff,
+        )
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return false;
+    };
+    let (ox, oy) = satukshell::overview::origin(index);
+    let stride = width as usize * 4;
+    let left = ox as usize;
+    let top = oy as usize;
+    let right = left + TILE_WIDTH as usize;
+    let bottom = top + TILE_HEIGHT as usize;
+    for y in (top..bottom.min(height as usize)).step_by(6) {
+        for x in (left..right.min(width as usize)).step_by(6) {
+            let offset = y * stride + x * 4;
+            if offset + 4 > image.data.len() {
+                continue;
+            }
+            let chunk = &image.data[offset..offset + 4];
+            if near([chunk[2], chunk[1], chunk[0]], PRIMARY) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn wait_tile_accent(
+    conn: &RustConnection,
+    window: u32,
+    width: u32,
+    height: u32,
+    index: usize,
+    what: &str,
+) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if accent_in_region(conn, window, width, height, index) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("{what} never rendered");
+}
+
+fn tile_center(conn: &RustConnection, window: u32, index: usize) -> (i16, i16) {
+    let (x, y, _, _) = geometry(conn, window).expect("overview geometry");
+    let (ox, oy) = satukshell::overview::origin(index);
+    (
+        (x + ox as i32 + TILE_WIDTH as i32 / 2) as i16,
+        (y + oy as i32 + TILE_HEIGHT as i32 / 2) as i16,
+    )
+}
+
 #[test]
 fn panel_is_a_dock_window_with_struts() {
     let (mut harness, conn) = start_harness(false, "C");
@@ -960,4 +1191,88 @@ fn the_socket_path_comes_from_the_runtime_directory() {
     shutdown_shell(&mut harness);
     drop(room);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn the_taskbar_lists_windows_and_focuses_the_clicked_one() {
+    let room = Room::start();
+    let config = write_config(TASKBAR_CONFIG);
+    let (mut harness, conn) = start_configured(&room.socket, &config, &[]);
+    let panel = wait_mapped(&conn, PANEL_TITLE);
+    wait_subscribers(&room, 1);
+
+    room.open_app(7, "editor", "Editor");
+    room.open_app(9, "term", "Terminal beta");
+    wait_windows_with_focus(&room.socket, &[(7, false), (9, true)]);
+    wait_task_accent(&conn, panel, (144, 288), "the focused Terminal entry");
+
+    click(&conn, 70, 16);
+    wait_focused(&room.socket, Some(7));
+    wait_task_accent(&conn, panel, (0, 140), "the clicked Editor entry");
+
+    focus_window(&conn, panel);
+    assert!(press_key(&conn, 0xff53), "Xvfb keymap lacks Right");
+    assert!(press_key(&conn, 0xff53), "Xvfb keymap lacks Right");
+    assert!(press_key(&conn, 0xff0d), "Xvfb keymap lacks Return");
+    wait_focused(&room.socket, Some(9));
+    wait_task_accent(
+        &conn,
+        panel,
+        (144, 288),
+        "the keyboard activated Terminal entry",
+    );
+
+    room.close(9);
+    wait_window_ids(&room.socket, &[7]);
+    click(&conn, 214, 16);
+    click(&conn, 70, 16);
+    wait_focused(&room.socket, Some(7));
+    wait_task_accent(&conn, panel, (0, 140), "the remaining Editor entry");
+    shutdown_shell(&mut harness);
+}
+
+#[test]
+fn the_overview_opens_from_the_panel_and_switches_workspaces() {
+    let room = Room::start();
+    let config = write_config(TASKBAR_CONFIG);
+    let (mut harness, conn) = start_configured(&room.socket, &config, &[]);
+    wait_mapped(&conn, PANEL_TITLE);
+    wait_subscribers(&room, 1);
+
+    click(&conn, 992, 16);
+    let overview = wait_for_window(&conn, OVERVIEW_TITLE)
+        .expect("overview window must open from the panel button");
+    let (ox, oy, ow, oh) = geometry(&conn, overview).expect("overview geometry");
+    assert_eq!((ow, oh), (OVERVIEW_WIDTH, OVERVIEW_HEIGHT));
+    assert!(ox >= 0 && oy >= 32, "the overview must open on the screen");
+    wait_tile_accent(&conn, overview, ow, oh, 0, "the active workspace tile");
+    assert!(
+        !accent_in_region(&conn, overview, ow, oh, 1),
+        "the inactive tile must stay plain"
+    );
+
+    let (tx, ty) = tile_center(&conn, overview, 1);
+    click(&conn, tx, ty);
+    wait_active(&room, 2);
+    wait_tile_accent(&conn, overview, ow, oh, 1, "the switched active tile");
+
+    focus_window(&conn, overview);
+    assert!(press_key(&conn, 0xff54), "Xvfb keymap lacks Down");
+    assert!(press_key(&conn, 0xff0d), "Xvfb keymap lacks Return");
+    wait_active(&room, 4);
+
+    assert!(press_key(&conn, 0xff1b), "Xvfb keymap lacks Escape");
+    assert!(
+        wait_gone(&conn, OVERVIEW_TITLE),
+        "escape must close the overview"
+    );
+    shutdown_shell(&mut harness);
+}
+
+#[test]
+fn the_overview_flag_opens_the_overview_at_boot() {
+    let (mut harness, conn) = start_args(&["--overview"], "C");
+    wait_for_window(&conn, PANEL_TITLE).expect("panel window");
+    wait_for_window(&conn, OVERVIEW_TITLE).expect("--overview must open the overview window");
+    shutdown_shell(&mut harness);
 }
