@@ -126,14 +126,59 @@ fn parse_desktop_text(text: &str, language: &str) -> Option<RawEntry> {
     Some(raw)
 }
 
+fn quoted_command(text: &str) -> Option<String> {
+    let rest = text.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let command = rest[..end].trim();
+    if command.is_empty() {
+        None
+    } else {
+        Some(command.to_string())
+    }
+}
+
+pub fn exec_command(exec: &str) -> Option<String> {
+    let trimmed = exec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(found) = quoted_command(trimmed) {
+        return Some(found);
+    }
+    let token = trimmed.split_whitespace().next()?;
+    if token.starts_with('%') {
+        return None;
+    }
+    let command = token.trim_matches('"');
+    if command.is_empty() {
+        None
+    } else {
+        Some(command.to_string())
+    }
+}
+
+pub fn exec_ok(exec: &str, exists: impl Fn(&str) -> bool, path_dirs: &[String]) -> bool {
+    let Some(command) = exec_command(exec) else {
+        return true;
+    };
+    if command.contains('/') {
+        exists(&command)
+    } else {
+        path_dirs
+            .iter()
+            .any(|dir| exists(&format!("{dir}/{command}")))
+    }
+}
+
 pub fn build_entry(file_stem: &str, text: &str, language: &str) -> Option<DesktopEntry> {
     let raw = parse_desktop_text(text, language)?;
     if raw.kind.as_deref() != Some("Application") {
         return None;
     }
+    let name = raw.name.filter(|value| !value.trim().is_empty())?;
     Some(DesktopEntry {
         id: file_stem.to_string(),
-        name: raw.name.unwrap_or_else(|| file_stem.to_string()),
+        name,
         localized_name: raw.localized_name.unwrap_or_default(),
         generic: raw.generic.unwrap_or_default(),
         localized_generic: raw.localized_generic.unwrap_or_default(),
@@ -254,6 +299,9 @@ pub fn discover(
         {
             continue;
         }
+        if !exec_ok(&entry.exec, &binary_exists, path_list) {
+            continue;
+        }
         entries.push(entry);
     }
     entries.sort_by(|a, b| {
@@ -316,6 +364,42 @@ Name=Kde app\n\
 Exec=kde-app\n\
 NotShowIn=Satuk;\n";
 
+    const UNNAMED: &str = "[Desktop Entry]\n\
+Type=Application\n\
+Exec=orbit\n";
+
+    const BLANK_NAME: &str = "[Desktop Entry]\n\
+Type=Application\n\
+Name=   \n\
+Exec=orbit\n";
+
+    const LOCALIZED_ONLY: &str = "[Desktop Entry]\n\
+Type=Application\n\
+Name[tr]=Y\u{f6}r\u{fc}t\u{fc}c\u{fc}\n\
+Exec=orbit\n";
+
+    const HIDDEN_FLAG: &str = "[Desktop Entry]\n\
+Type=Application\n\
+Name=Ghost\n\
+Exec=ghost\n\
+Hidden=true\n";
+
+    const IGNORED_FIXTURE: &str = "[Desktop Entry]\n\
+Type=Application\n\
+Version=1.5\n\
+Name=ignored\n\
+Icon=\n\
+Exec=\"/home/tester/afaq153/obj-afaq/dist/bin/xpcshell\"\n";
+
+    const TURKISH: &str = "[Desktop Entry]\n\
+Type=Application\n\
+Name=Hava Durumu\n\
+Name[tr]=Hava Durumu\n\
+GenericName=Weather\n\
+GenericName[tr]=Meteoroloji\n\
+Exec=satuk-weather %U\n\
+TryExec=satuk-weather\n";
+
     #[test]
     fn parses_localized_names() {
         let entry = build_entry("satuk-files", SAMPLE, "tr").expect("entry");
@@ -331,6 +415,70 @@ NotShowIn=Satuk;\n";
     fn hides_no_display_and_hidden_entries() {
         let entry = build_entry("hidden", HIDDEN, "en").expect("entry");
         assert!(!entry_visible(&entry, &[]));
+        let ghost = build_entry("ghost", HIDDEN_FLAG, "en").expect("entry");
+        assert!(ghost.hidden);
+        assert!(!entry_visible(&ghost, &[]));
+    }
+
+    #[test]
+    fn skips_entries_without_usable_name() {
+        assert!(build_entry("orbit", UNNAMED, "en").is_none());
+        assert!(build_entry("orbit", BLANK_NAME, "en").is_none());
+        assert!(build_entry("orbit", LOCALIZED_ONLY, "en").is_none());
+    }
+
+    #[test]
+    fn exec_commands_accept_quoted_paths_and_field_codes() {
+        assert_eq!(
+            exec_command("\"/path with space/bin\" --flag"),
+            Some("/path with space/bin".to_string())
+        );
+        assert_eq!(
+            exec_command("satuk-weather %U"),
+            Some("satuk-weather".to_string())
+        );
+        assert_eq!(
+            exec_command("\"/unclosed/bin"),
+            Some("/unclosed/bin".to_string())
+        );
+        assert_eq!(exec_command("   %f "), None);
+        assert_eq!(exec_command("   "), None);
+        assert_eq!(exec_command("\" /empty \" %U"), Some("/empty".to_string()));
+    }
+
+    #[test]
+    fn exec_targets_must_resolve_like_try_exec() {
+        let dirs = vec!["/usr/bin".to_string()];
+        let exists = |candidate: &str| candidate == "/usr/bin/satuk-weather";
+        assert!(exec_ok("satuk-weather %U", exists, &dirs));
+        assert!(exec_ok("/usr/bin/satuk-weather", exists, &dirs));
+        assert!(exec_ok("%f", exists, &dirs));
+        assert!(!exec_ok(
+            "\"/home/tester/afaq153/obj-afaq/dist/bin/xpcshell\"",
+            exists,
+            &dirs
+        ));
+        assert!(!exec_ok("missing-tool", exists, &dirs));
+    }
+
+    #[test]
+    fn discover_skips_fixture_entries_with_missing_exec_targets() {
+        let base =
+            std::env::temp_dir().join(format!("satuk-entries-fixtures-{}", std::process::id()));
+        let dir = base.join("applications");
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        std::fs::write(dir.join("a.b.c.desktop"), IGNORED_FIXTURE).expect("ignored fixture");
+        std::fs::write(dir.join("satuk-weather.desktop"), TURKISH).expect("turkish fixture");
+        let exists = |candidate: &str| candidate.ends_with("/satuk-weather");
+        let dirs = vec![dir.clone()];
+        let entries = discover(&dirs, "tr", &[], exists, &["/usr/bin".to_string()]);
+        std::fs::remove_dir_all(&base).ok();
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert!(!ids.contains(&"a.b.c"));
+        assert_eq!(ids, vec!["satuk-weather"]);
+        let weather = &entries[0];
+        assert_eq!(weather.localized_display(), "Hava Durumu");
+        assert_eq!(weather.localized_generic_name(), "Meteoroloji");
     }
 
     #[test]

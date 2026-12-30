@@ -222,7 +222,7 @@ mod tests {
                 _ => None,
             },
             None,
-            |candidate| candidate.ends_with("/true"),
+            |candidate| std::path::Path::new(candidate).exists(),
         );
         assert!(!entries.is_empty());
         assert!(
