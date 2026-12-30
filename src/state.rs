@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use crate::entries::{self, DesktopEntry};
 use crate::launcher::LauncherState;
 use crate::locale::{Language, Texts};
+use crate::overview::OverviewState;
 use crate::quick::QuickSettings;
+use crate::taskbar::TaskbarState;
 use crate::timefmt::ClockStyle;
 use satuk::config::{Config, Edge, Panel};
 
@@ -55,6 +57,8 @@ pub struct ShellState {
     pub entries: Vec<DesktopEntry>,
     pub launcher: LauncherState,
     pub quick: QuickSettings,
+    pub taskbar: TaskbarState,
+    pub overview: OverviewState,
     pub last_launch_error: Option<String>,
 }
 
@@ -88,6 +92,8 @@ impl ShellState {
             entries,
             launcher,
             quick: QuickSettings::default(),
+            taskbar: TaskbarState::default(),
+            overview: OverviewState::default(),
             last_launch_error: None,
         }
     }
