@@ -209,6 +209,17 @@ fn lib_candidates() -> Option<PathBuf> {
     if let Ok(override_dir) = env::var("SATUK_SHELL_X11_LIB_DIR") {
         candidates.push(PathBuf::from(override_dir));
     }
+    if let Ok(paths) = env::var("LD_LIBRARY_PATH") {
+        candidates.extend(env::split_paths(&paths));
+    }
+    let arch = env::consts::ARCH;
+    for base in ["/usr/lib", "/lib"] {
+        candidates.push(PathBuf::from(format!("{base}/{arch}-linux-gnu")));
+        candidates.push(PathBuf::from(format!("{base}/{arch}-linux-musl")));
+    }
+    for base in ["/usr/lib64", "/usr/lib", "/lib64", "/lib", "/usr/local/lib"] {
+        candidates.push(PathBuf::from(base.to_string()));
+    }
     for revision in ["184", "177"] {
         candidates.push(PathBuf::from(format!(
             "/snap/gnome-46-2404/{revision}/usr/lib/x86_64-linux-gnu"
