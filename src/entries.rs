@@ -29,6 +29,7 @@ pub struct DesktopEntry {
 struct RawEntry {
     kind: Option<String>,
     name: Option<String>,
+    icon: Option<String>,
     localized_name: Option<String>,
     generic: Option<String>,
     localized_generic: Option<String>,
@@ -100,6 +101,7 @@ fn parse_desktop_text(text: &str, language: &str) -> Option<RawEntry> {
         match key {
             "Type" => raw.kind = Some(value.to_string()),
             "Name" => raw.name = Some(value.to_string()),
+            "Icon" => raw.icon = Some(value.to_string()),
             "GenericName" => raw.generic = Some(value.to_string()),
             "Exec" => raw.exec = Some(value.to_string()),
             "TryExec" => raw.try_exec = Some(value.to_string()),
@@ -176,6 +178,13 @@ pub fn build_entry(file_stem: &str, text: &str, language: &str) -> Option<Deskto
         return None;
     }
     let name = raw.name.filter(|value| !value.trim().is_empty())?;
+    if raw
+        .icon
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return None;
+    }
     Some(DesktopEntry {
         id: file_stem.to_string(),
         name,
@@ -391,6 +400,11 @@ Name=ignored\n\
 Icon=\n\
 Exec=\"/home/tester/afaq153/obj-afaq/dist/bin/xpcshell\"\n";
 
+    const LEFTOVER_FIXTURE: &str = "[Desktop Entry]\n\
+Type=Application\n\
+Name=Leftover\n\
+Exec=/opt/gone/bin/tool\n";
+
     const TURKISH: &str = "[Desktop Entry]\n\
 Type=Application\n\
 Name=Hava Durumu\n\
@@ -462,19 +476,37 @@ TryExec=satuk-weather\n";
     }
 
     #[test]
+    fn empty_icons_are_not_usable_entries() {
+        assert!(build_entry("a.b.c", IGNORED_FIXTURE, "en").is_none());
+        let iconed = "[Desktop Entry]\n\
+Type=Application\n\
+Name=Files\n\
+Icon=satuk-files\n\
+Exec=satuk-files\n";
+        assert!(build_entry("satuk-files", iconed, "en").is_some());
+        let missing = "[Desktop Entry]\n\
+Type=Application\n\
+Name=Files\n\
+Exec=satuk-files\n";
+        assert!(build_entry("satuk-files", missing, "en").is_some());
+    }
+
+    #[test]
     fn discover_skips_fixture_entries_with_missing_exec_targets() {
         let base =
             std::env::temp_dir().join(format!("satuk-entries-fixtures-{}", std::process::id()));
         let dir = base.join("applications");
         std::fs::create_dir_all(&dir).expect("fixture directory");
         std::fs::write(dir.join("a.b.c.desktop"), IGNORED_FIXTURE).expect("ignored fixture");
+        std::fs::write(dir.join("leftover.desktop"), LEFTOVER_FIXTURE).expect("leftover fixture");
         std::fs::write(dir.join("satuk-weather.desktop"), TURKISH).expect("turkish fixture");
-        let exists = |candidate: &str| candidate.ends_with("/satuk-weather");
+        let exists = |candidate: &str| {
+            candidate.ends_with("/satuk-weather") || candidate.ends_with("/bin/xpcshell")
+        };
         let dirs = vec![dir.clone()];
         let entries = discover(&dirs, "tr", &[], exists, &["/usr/bin".to_string()]);
         std::fs::remove_dir_all(&base).ok();
         let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
-        assert!(!ids.contains(&"a.b.c"));
         assert_eq!(ids, vec!["satuk-weather"]);
         let weather = &entries[0];
         assert_eq!(weather.localized_display(), "Hava Durumu");
