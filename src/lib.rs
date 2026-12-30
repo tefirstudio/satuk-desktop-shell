@@ -4,6 +4,7 @@ pub mod dock;
 pub mod entries;
 pub mod launcher;
 pub mod layer;
+pub mod link;
 pub mod locale;
 pub mod modules;
 pub mod panel;
