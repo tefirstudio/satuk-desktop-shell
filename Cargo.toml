@@ -1,0 +1,29 @@
+[package]
+name = "satuk-desktop-shell"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Satuk Desktop shell with panels, a launcher and quick settings"
+
+[lib]
+name = "satukshell"
+path = "src/lib.rs"
+
+[[bin]]
+name = "satuk-shell"
+path = "src/main.rs"
+
+[[bin]]
+name = "satuk-shell-layer"
+path = "src/layermain.rs"
+
+[dependencies]
+satuk-desktop-core = { git = "https://github.com/tefirstudio/satuk-desktop-core.git", rev = "f68153a9a4f30d1c1549eeaff2d2e4d260149804" }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "thread-pool"] }
+x11rb = { version = "0.14", default-features = false, features = ["libc", "extra-traits", "xtest"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[lints.rust]
+unsafe_code = "forbid"

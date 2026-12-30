@@ -15,3 +15,7 @@ Build one small event-driven desktop shell with interchangeable layouts. Separat
 - Demonstrate one-keystroke launch, drag or keyboard window placement, task switching and quick settings on both sessions. Test 1024×768, 1366×768 and 1920×1080 at multiple scales.
 - Restart the shell without closing clients, resetting the keyboard or stealing focus. Check recovery when both panels and launcher are hidden.
 - Verify Turkish, English, fallback language, long text, unplugged audio and offline network states. Capture real light and dark screenshots and measure idle wakeups with and without optional widgets.
+
+## Status
+
+Verified on Xvfb at 1024×768 on this branch: the top dock panel with dock window type, sticky and above states, top struts, exact geometry and rendered modules; launcher discovery, ranking, keyboard navigation, `gtk-launch` identifier validation; the quick settings toggles window; the `Super` and `--launcher` paths; Turkish and English catalogs; minute-boundary clock updates driven by injected times. The remaining acceptance cases above stay open, including both real sessions, other resolutions and scales, idle wakeup measurement and light and dark screenshots.
