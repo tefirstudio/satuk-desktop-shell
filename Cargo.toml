@@ -18,7 +18,7 @@ name = "satuk-shell-layer"
 path = "src/layermain.rs"
 
 [dependencies]
-satuk-desktop-core = { git = "https://github.com/tefirstudio/satuk-desktop-core.git", rev = "a762556926d2b7a6bebb6297003bc85c3cc4ed59" }
+satuk-desktop-core = { git = "https://github.com/tefirstudio/satuk-desktop-core.git", rev = "f68153a9a4f30d1c1549eeaff2d2e4d260149804" }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "thread-pool"] }
 x11rb = { version = "0.14", default-features = false, features = ["libc", "extra-traits", "xtest"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
