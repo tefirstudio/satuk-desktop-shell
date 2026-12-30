@@ -2,6 +2,7 @@
 "shell.panel.workspaces" = "Çalışma alanları"
 "shell.panel.workspace" = "{number}. çalışma alanı"
 "shell.panel.window.unavailable" = "Odaklı pencere yok"
+"shell.panel.window.offline" = "Oturum bağlı değil"
 "shell.panel.network" = "Ağ kullanılamıyor"
 "shell.panel.volume" = "Ses kullanılamıyor"
 "shell.panel.battery" = "Pil kullanılamıyor"

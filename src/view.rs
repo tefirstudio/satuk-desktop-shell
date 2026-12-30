@@ -118,9 +118,14 @@ fn workspace_row<'a>(state: &'a ShellState) -> View<'a> {
 }
 
 fn window_title_view<'a>(state: &'a ShellState) -> View<'a> {
+    let fallback = if state.link_online {
+        "shell.panel.window.unavailable"
+    } else {
+        "shell.panel.window.offline"
+    };
     let label = match &state.window_title {
         Some(title) => text(title.clone()).size(12),
-        None => text(state.texts.text("shell.panel.window.unavailable"))
+        None => text(state.texts.text(fallback))
             .size(12)
             .style(|theme: &iced::Theme| iced::widget::text::Style {
                 color: Some(theme.extended_palette().secondary.weak.color),

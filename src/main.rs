@@ -1,15 +1,29 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let open_launcher = args.iter().any(|arg| arg == "--launcher");
-    let unknown: Vec<&String> = args.iter().filter(|arg| *arg != "--launcher").collect();
+    let mut open_launcher = false;
+    let mut socket: Option<String> = None;
+    let mut unknown: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--launcher" => open_launcher = true,
+            "--socket" => match args.next() {
+                Some(value) => socket = Some(value),
+                None => {
+                    eprintln!("satuk-shell: --socket needs a path");
+                    std::process::exit(2);
+                }
+            },
+            other => unknown.push(other.to_string()),
+        }
+    }
     if !unknown.is_empty() {
-        for arg in unknown {
+        for arg in &unknown {
             eprintln!("satuk-shell: unknown option {arg}");
         }
-        eprintln!("satuk-shell: usage: satuk-shell [--launcher]");
+        eprintln!("satuk-shell: usage: satuk-shell [--launcher] [--socket <path>]");
         std::process::exit(2);
     }
-    std::process::exit(satukshell::panel::run(open_launcher));
+    std::process::exit(satukshell::panel::run(open_launcher, socket.as_deref()));
 }

@@ -2,6 +2,7 @@
 "shell.panel.workspaces" = "Workspaces"
 "shell.panel.workspace" = "Workspace {number}"
 "shell.panel.window.unavailable" = "No focused window"
+"shell.panel.window.offline" = "Session is not connected"
 "shell.panel.network" = "Network unavailable"
 "shell.panel.volume" = "Volume unavailable"
 "shell.panel.battery" = "Battery unavailable"

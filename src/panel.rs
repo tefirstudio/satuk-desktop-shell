@@ -11,6 +11,7 @@ use iced::{Point, Subscription, Task, Theme, daemon};
 use crate::dock::{self, DockReport, LAUNCHER_TITLE, PANEL_TITLE, QUICK_TITLE};
 use crate::entries as entry_tools;
 use crate::launcher::valid_launch_id;
+use crate::link::{self, LinkCommand, LinkEvent};
 use crate::locale::Texts;
 use crate::modules;
 use crate::state::{self, ShellState};
@@ -63,6 +64,8 @@ pub enum Message {
         captured: bool,
     },
     LaunchFinished(Result<String, String>),
+    Link(LinkEvent),
+    LinkRetry,
 }
 
 pub fn build_shell(context: BootContext) -> Shell {
@@ -227,6 +230,7 @@ pub fn update(shell: &mut Shell, message: Message) -> Task<Message> {
         }
         Message::WorkspaceSelected(number) => {
             modules::select_workspace_from_click(&mut shell.state, number);
+            link::dispatch(LinkCommand::Execute(modules::workspace_action(number)));
             Task::none()
         }
         Message::LauncherQuery(query) => {
@@ -301,6 +305,29 @@ pub fn update(shell: &mut Shell, message: Message) -> Task<Message> {
         }
         Message::QuickToggled(id) => {
             modules::quick_settings_toggle(&mut shell.state, id);
+            Task::none()
+        }
+        Message::Link(event) => match event {
+            LinkEvent::Online => {
+                modules::link_online(&mut shell.state, true);
+                Task::none()
+            }
+            LinkEvent::Closed => {
+                modules::link_online(&mut shell.state, false);
+                Task::none()
+            }
+            LinkEvent::Windows(list) => {
+                modules::apply_windows(&mut shell.state, &list);
+                Task::none()
+            }
+            LinkEvent::Workspaces(list) => {
+                modules::apply_workspaces(&mut shell.state, &list);
+                Task::none()
+            }
+            LinkEvent::Focus(_) => Task::none(),
+        },
+        Message::LinkRetry => {
+            link::dispatch(LinkCommand::Retry);
             Task::none()
         }
         Message::KeyPressed {
@@ -389,7 +416,11 @@ pub fn theme(_shell: &Shell, _id: window::Id) -> Theme {
 }
 
 pub fn subscription(_shell: &Shell) -> Subscription<Message> {
-    Subscription::batch([minute_tick(), key_events()])
+    Subscription::batch([minute_tick(), key_events(), session_link()])
+}
+
+fn session_link() -> Subscription<Message> {
+    Subscription::run(link::spawn).map(Message::Link)
 }
 
 fn minute_tick() -> Subscription<Message> {
@@ -421,6 +452,7 @@ fn key_events() -> Subscription<Message> {
                 captured,
             })
         }
+        iced::Event::Window(iced::window::Event::Focused) => Some(Message::LinkRetry),
         _ => None,
     })
 }
@@ -442,7 +474,7 @@ fn sleep_until_epoch(target: i64) -> i64 {
     }
 }
 
-pub fn run(open_launcher: bool) -> i32 {
+pub fn run(open_launcher: bool, socket: Option<&str>) -> i32 {
     let screen = match dock::screen_geometry() {
         Ok(screen) => screen,
         Err(error) => {
@@ -450,6 +482,7 @@ pub fn run(open_launcher: bool) -> i32 {
             return 1;
         }
     };
+    link::prepare(link::resolve(socket));
     let context = BootContext {
         screen,
         open_launcher,
